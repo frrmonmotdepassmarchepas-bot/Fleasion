@@ -1,4 +1,4 @@
-"""Verify an immutable architecture-specific Rosemary release candidate."""
+"""Verify an immutable architecture-specific Rosemary release candidate for Windows."""
 
 from __future__ import annotations
 
@@ -6,17 +6,15 @@ import argparse
 import hashlib
 import json
 import re
-import tarfile
+import zipfile
 from pathlib import Path
 from typing import cast
 
 EXPECTED_FILES = frozenset(
     {
-        'Rosemary/bin/rosemary',
-        'Rosemary/lib/libMoltenVK.dylib',
+        'Rosemary/bin/rosemary.exe',
         'Rosemary/source.json',
         'Rosemary/LICENSE',
-        'Rosemary/LICENSE-MoltenVK',
         'Rosemary/usage.md',
     }
 )
@@ -26,13 +24,13 @@ ARCHES = frozenset({'arm64', 'x86_64'})
 
 
 def verify(directory: Path, arch: str, source_commit: str) -> None:
-    """Verify checksums, upstream identity, manifest and archive members."""
+    """Verify checksums, upstream identity, manifest and zip archive members."""
     if arch not in ARCHES or not SOURCE_PATTERN.fullmatch(source_commit):
         msg = 'Invalid Rosemary source commit or architecture'
         raise ValueError(msg)
 
-    basename = f'Rosemary-Fleasion-{source_commit[:12]}-macos-{arch}'
-    archive_path = directory / f'{basename}.tar.gz'
+    basename = f'Rosemary-Fleasion-{source_commit[:12]}-windows-{arch}'
+    archive_path = directory / f'{basename}.zip'
     manifest_path = directory / f'{basename}.json'
     sums_path = directory / f'SHA256SUMS.{arch}'
     expected_names = {archive_path.name, manifest_path.name}
@@ -69,55 +67,44 @@ def verify(directory: Path, arch: str, source_commit: str) -> None:
         'schema_version': 1,
         'source_commit': source_commit,
         'upstream_base': source_commit,
-        'platform': 'macos',
+        'platform': 'windows',
         'arch': arch,
-        'get_task_allow': True,
-        'metal_backend': 'native',
-        'vulkan_library': 'MoltenVK',
-        'vulkan_version': '1.4.2',
     }
     if any(manifest.get(key) != value for key, value in expected.items()):
         msg = f'{arch}: wrong source or runtime manifest identity'
         raise ValueError(msg)
-    for key in ('binary_sha256', 'vulkan_library_sha256'):
-        value = manifest.get(key)
-        if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
-            msg = f'{arch}: missing or invalid {key}'
-            raise ValueError(msg)
 
-    with tarfile.open(archive_path, 'r:gz') as bundle:
-        members = bundle.getmembers()
-        paths = [member.name for member in members if member.isfile()]
+    value = manifest.get('binary_sha256')
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
+        msg = f'{arch}: missing or invalid binary_sha256'
+        raise ValueError(msg)
+
+    with zipfile.ZipFile(archive_path, 'r') as bundle:
+        members = bundle.infolist()
+        paths = [member.filename for member in members if not member.is_dir()]
         if (
             len(paths) != len(EXPECTED_FILES)
             or set(paths) != EXPECTED_FILES
             or any(
-                member.issym()
-                or member.islnk()
-                or not (member.isfile() or member.isdir())
-                or member.name.startswith('/')
-                or '..' in Path(member.name).parts
+                member.filename.startswith('/')
+                or '..' in Path(member.filename).parts
                 for member in members
             )
         ):
-            msg = f'{arch}: unexpected archive content or links'
+            msg = f'{arch}: unexpected zip archive content or paths'
             raise ValueError(msg)
 
         checks = {
             'Rosemary/source.json': hashlib.sha256(manifest_bytes).hexdigest(),
-            'Rosemary/bin/rosemary': manifest['binary_sha256'],
-            'Rosemary/lib/libMoltenVK.dylib': manifest['vulkan_library_sha256'],
+            'Rosemary/bin/rosemary.exe': manifest['binary_sha256'],
         }
         for name, expected_digest in checks.items():
-            stream = bundle.extractfile(name)
-            if stream is None:
-                msg = f'{arch}: archive missing {name}'
-                raise ValueError(msg)
-            with stream:
+            with bundle.open(name) as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             if digest != expected_digest:
                 msg = f'{arch}: archived {name} does not match its manifest'
                 raise ValueError(msg)
+
     print(f'{arch}: verified {basename} (exact upstream {source_commit})')
 
 
@@ -133,3 +120,4 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
