@@ -1,0 +1,366 @@
+name: Build pinned upstream Rosemary for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a previously validated Rosemary build (no rebuild)'
+        type: boolean
+        required: true
+        default: false
+      candidate_run_id:
+        description: 'Required only when Publish is true: successful candidate build run ID'
+        type: string
+        required: false
+      reuse_arm64_run_id:
+        description: 'Candidate only: reuse a previously successful ARM64 artifact (blank = build ARM64)'
+        type: string
+        required: false
+      reuse_x86_64_run_id:
+        description: 'Candidate only: reuse a previously successful x64 artifact (blank = build x64)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  ROSEMARY_SOURCE_COMMIT: ceba90a91a010e42c392bf724cbc0b8742a074f9
+  RUST_TOOLCHAIN: '1.99.0'
+
+jobs:
+  plan:
+    if: ${{ !inputs.publish }}
+    name: Select architecture builds and verified artifact reuse
+    runs-on: ubuntu-latest
+    outputs:
+      build_matrix: ${{ steps.select.outputs.build_matrix }}
+      reuse_matrix: ${{ steps.select.outputs.reuse_matrix }}
+      build_count: ${{ steps.select.outputs.build_count }}
+      reuse_count: ${{ steps.select.outputs.reuse_count }}
+    steps:
+      - name: Validate inputs and plan each architecture
+        id: select
+        shell: bash
+        env:
+          REUSE_ARM64: ${{ inputs.reuse_arm64_run_id }}
+          REUSE_X86_64: ${{ inputs.reuse_x86_64_run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+
+          build, reuse = [], []
+          for arch, runner, rust_target, run_id in (
+              ('arm64', 'windows-11-arm', 'aarch64-pc-windows-msvc', os.environ['REUSE_ARM64']),
+              ('x86_64', 'windows-latest', 'x86_64-pc-windows-msvc', os.environ['REUSE_X86_64']),
+          ):
+              if run_id:
+                  if not run_id.isascii() or not run_id.isdecimal() or int(run_id) <= 0:
+                      raise SystemExit(f'Invalid {arch} source run ID')
+                  if int(run_id) == int(os.environ['GITHUB_RUN_ID']):
+                      raise SystemExit('Cannot reuse artifacts from current run')
+                  reuse.append({'arch': arch, 'run_id': run_id})
+              else:
+                  build.append({'arch': arch, 'runner': runner, 'rust_target': rust_target})
+
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as out:
+              for name, entries in (('build', build), ('reuse', reuse)):
+                  out.write(f'{name}_matrix={json.dumps({"include": entries}, separators=(",", ":"))}\n')
+                  out.write(f'{name}_count={len(entries)}\n')
+          PYCODE
+
+  rosemary:
+    needs: plan
+    if: ${{ !inputs.publish && needs.plan.outputs.build_count != '0' }}
+    name: Upstream Rosemary ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.build_matrix) }}
+    steps:
+      - name: Fetch exact upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com
+          git -C upstream fetch --depth 1 origin "$ROSEMARY_SOURCE_COMMIT"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$ROSEMARY_SOURCE_COMMIT"
+          test ! -e upstream/crates/rosemary/src/fleasion_ipc.rs
+          test ! -e upstream/crates/rosemary/src/fleasion_tls.rs
+
+      - name: Install upstream Windows dependencies (SDL3 headers)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://github.com" -OutFile "$env:RUNNER_TEMP\SDL3.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\SDL3.zip" -DestinationPath "$env:RUNNER_TEMP\SDL3"
+          $sdlDir = (Get-ChildItem "$env:RUNNER_TEMP\SDL3" -Directory)[0].FullName
+          "SDL3_INCLUDE_DIR=$sdlDir\include" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CMAKE_PREFIX_PATH=$sdlDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --target "${{ matrix.rust_target }}" --profile minimal
+
+      - name: Restore Cargo dependency cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/git/db
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: rosemary-cargo-v1-win-${{ matrix.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('upstream/Cargo.lock') }}
+
+      - name: Fetch and build unmodified upstream Rosemary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          cargo +"$RUST_TOOLCHAIN" fetch --locked
+          cargo +"$RUST_TOOLCHAIN" build --locked --offline --release --target "${{ matrix.rust_target }}" -p rosemary --bin rosemary
+      - name: Package pinned runtime with manifest and hashes
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/staging/Rosemary/bin
+          cp "upstream/target/${RUST_TARGET}/release/rosemary.exe" dist/staging/Rosemary/bin/rosemary.exe
+          cp upstream/LICENSE dist/staging/Rosemary/LICENSE
+          cp upstream/docs/usage.md dist/staging/Rosemary/usage.md
+
+          python - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          binary = Path('dist/staging/Rosemary/bin/rosemary.exe')
+          sha = os.environ['ROSEMARY_SOURCE_COMMIT']
+          data = {
+              'schema_version': 1,
+              'package': 'Fleasion pinned unmodified upstream Rosemary',
+              'platform': 'windows',
+              'arch': os.environ['ARCH'],
+              'source_commit': sha,
+              'upstream_base': sha,
+              'rosemary_version': subprocess.check_output(
+                  [str(binary.resolve()), '--version'], text=True
+              ).splitlines()[0].split()[1],
+              'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+          }
+          Path('dist/staging/Rosemary/source.json').write_text(
+              json.dumps(data, sort_keys=True, indent=2) + '\n', encoding='utf-8'
+          )
+          PY
+
+          short_sha="${ROSEMARY_SOURCE_COMMIT:0:12}"
+          name="Rosemary-Fleasion-${short_sha}-windows-${ARCH}"
+          python -c "import shutil; shutil.make_archive('dist/${name}', 'zip', 'dist/staging', 'Rosemary')"
+          cp dist/staging/Rosemary/source.json "dist/${name}.json"
+          rm -rf dist/staging
+          (
+            cd dist
+            sha256sum "${name}.zip" "${name}.json" > "SHA256SUMS.${ARCH}"
+            sha256sum --check "SHA256SUMS.${ARCH}"
+          )
+
+      - name: Upload architecture-specific verification artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rosemary-upstream-windows-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+  reuse:
+    needs: plan
+    if: ${{ !inputs.publish && needs.plan.outputs.reuse_count != '0' }}
+    name: Reuse verified Rosemary ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.reuse_matrix) }}
+    steps:
+      - name: Check out candidate artifact verifier
+        uses: actions/checkout@v4
+
+      - name: Verify original run, successful architecture job and exact artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ matrix.run_id }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]] || { echo 'Invalid source run ID'; exit 1; }
+          test "$SOURCE_RUN_ID" != "$GITHUB_RUN_ID"
+          workflow_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/rosemary-upstream-windows.yml" --jq '.id')
+          default_branch=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+          test "$GITHUB_REF" = "refs/heads/${default_branch}"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}" \
+            | jq -e --argjson workflow_id "$workflow_id" --arg branch "$default_branch" \
+                --arg repository "$GITHUB_REPOSITORY" \
+                '.workflow_id == $workflow_id and .event == "workflow_dispatch" and
+                 .status == "completed" and .head_branch == $branch and
+                 .repository.full_name == $repository' > /dev/null
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}/jobs?per_page=100" \
+            | jq -e --arg built "Upstream Rosemary ${ARCH}" \
+                --arg reused "Reuse verified Rosemary ${ARCH}" \
+                '[.jobs[] | select(.conclusion == "success" and
+                 (.name == $built or .name == $reused))] | length == 1' > /dev/null
+          mkdir -p "candidate/${ARCH}"
+          gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "rosemary-upstream-windows-${ARCH}" --dir "candidate/${ARCH}"
+          python3 .github/scripts/verify_rosemary_candidate.py \
+            --directory "candidate/${ARCH}" \
+            --arch "$ARCH" --source-commit "$ROSEMARY_SOURCE_COMMIT"
+
+      - name: Retain the exact previously built artifact in this candidate run
+        uses: actions/upload-artifact@v4
+        with:
+          name: rosemary-upstream-windows-${{ matrix.arch }}
+          path: candidate/${{ matrix.arch }}/*
+          if-no-files-found: error
+          retention-days: 90
+
+  promote:
+    if: ${{ inputs.publish }}
+    name: Promote previously validated artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Check out artifact verifier
+        uses: actions/checkout@v4
+
+      - name: Validate candidate workflow run and provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || { echo 'Candidate run ID must be numeric'; exit 1; }
+          workflow_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/rosemary-upstream-windows.yml" --jq '.id')
+          default_branch=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+          test "$GITHUB_REF" = "refs/heads/${default_branch}"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}" \
+            | jq -e --argjson workflow_id "$workflow_id" --arg branch "$default_branch" \
+                --arg repository "$GITHUB_REPOSITORY" \
+                '.workflow_id == $workflow_id and .event == "workflow_dispatch" and
+                 .conclusion == "success" and .head_branch == $branch and
+                 .repository.full_name == $repository' > /dev/null
+
+      - name: Download and verify candidate artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          set -euo pipefail
+          short_sha="${ROSEMARY_SOURCE_COMMIT:0:12}"
+          mkdir -p dist
+          for arch in arm64 x86_64; do
+            mkdir -p "candidate/${arch}"
+            gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "rosemary-upstream-windows-${arch}" --dir "candidate/${arch}"
+            name="Rosemary-Fleasion-${short_sha}-windows-${arch}"
+            python3 .github/scripts/verify_rosemary_candidate.py \
+              --directory "candidate/${arch}" \
+              --arch "$arch" --source-commit "$ROSEMARY_SOURCE_COMMIT"
+            cp "candidate/${arch}/${name}.zip" "dist/${name}.zip"
+            cp "candidate/${arch}/${name}.json" "dist/${name}.json"
+          done
+          cat candidate/arm64/SHA256SUMS.arm64 candidate/x86_64/SHA256SUMS.x86_64 | sort -k2 > dist/SHA256SUMS
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - name: Sign update pointer and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          SIGNING_KEY_B64: ${{ secrets.ROSEMARY_UPDATE_SIGNING_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          private_key="$RUNNER_TEMP/rosemary-update-private.pem"
+          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$private_key"
+          chmod 600 "$private_key"
+          trap 'rm -f "$private_key"' EXIT
+          openssl pkey -in "$private_key" -pubout -out "$RUNNER_TEMP/rosemary-update-public.pem"
+      - name: Sign update pointer and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          SIGNING_KEY_B64: ${{ secrets.ROSEMARY_UPDATE_SIGNING_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          private_key="$RUNNER_TEMP/rosemary-update-private.pem"
+          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$private_key"
+          chmod 600 "$private_key"
+          trap 'rm -f "$private_key"' EXIT
+          openssl pkey -in "$private_key" -pubout -out "$RUNNER_TEMP/rosemary-update-public.pem"
+
+          # --- AJOUTE LE BLOC ICI ---
+          actual_public=$(openssl pkey -in "$private_key" -pubout -outform DER | tail -c 32 | base64 -w 0)
+          test "$actual_public" = 'TA_PROPRE_CLE_PUBLIQUE_BASE64' || {
+            echo 'Signing key does not match the trust anchor compiled into Fleasion'; exit 1;
+          }
+          # --------------------------
+
+          python3 - <<'PY'
+
+
+          python3 - <<'PY'
+          import base64, hashlib, json, os, subprocess
+          from pathlib import Path
+
+          source = os.environ['ROSEMARY_SOURCE_COMMIT']
+          archives, manifests = {}, {}
+          for arch in ('arm64', 'x86_64'):
+              name = f'Rosemary-Fleasion-{source[:12]}-windows-{arch}'
+              archives[arch] = hashlib.sha256(Path(f'dist/{name}.zip').read_bytes()).hexdigest()
+              manifests[arch] = hashlib.sha256(Path(f'dist/{name}.json').read_bytes()).hexdigest()
+
+          payload = {
+              'generation': int(os.environ['CANDIDATE_RUN_ID']),
+              'source_commit': source,
+              'upstream_base': source,
+              'release_tag': f'fleasion-rosemary-win-{source[:12]}',
+              'archive_sha256': archives,
+              'manifest_sha256': manifests,
+          }
+          payload_bytes = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+          Path('rosemary-update-payload.json').write_bytes(payload_bytes)
+          PY
+
+          openssl pkeyutl -sign -rawin -inkey "$private_key" -in rosemary-update-payload.json -out rosemary-update-signature.bin
+          python3 - <<'PY'
+          import base64, json
+          from pathlib import Path
+          payload = json.loads(Path('rosemary-update-payload.json').read_bytes())
+          sig = base64.b64encode(Path('rosemary-update-signature.bin').read_bytes()).decode()
+          Path('rosemary-update-pointer.json').write_text(json.dumps({'schema': 1, 'payload': payload, 'signature': sig}, sort_keys=True, separators=(',', ':')) + '\n')
+          PY
+
+          tag="fleasion-rosemary-win-${ROSEMARY_SOURCE_COMMIT:0:12}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes "Unmodified upstream Rosemary ${ROSEMARY_SOURCE_COMMIT} for Windows." --prerelease || true
+
+          branch=main
+          content_path=rosemary-updates/latest-windows.json
+previous_sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${content_path}?ref=${branch}" --jq '.sha' 2>/dev/null || true)
+args=(-X PUT "repos/${GITHUB_REPOSITORY}/contents/${content_path}" -f "branch=${branch}" -f "message=Update Windows Rosemary pointer ${ROSEMARY_SOURCE_COMMIT:0:12}" -f "content=$(base64 -w 0 rosemary-update-pointer.json)")
+[ -n "$previous_sha" ] && args+=(-f "sha=$previous_sha")
+gh api "${args[@]}" >/dev/null
