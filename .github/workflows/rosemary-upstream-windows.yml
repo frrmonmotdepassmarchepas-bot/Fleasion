@@ -123,9 +123,8 @@ jobs:
         run: |
           set -euo pipefail
           cd upstream
-          cargo +"$RUST_TOOLCHAIN" fetch --locked
-          cargo +"$RUST_TOOLCHAIN" build --locked --offline --release --target "${{ matrix.rust_target }}" -p rosemary --bin rosemary
-      - name: Package pinned runtime with manifest and hashes
+
+           - name: Package pinned runtime with manifest and hashes
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
@@ -298,29 +297,6 @@ jobs:
           chmod 600 "$private_key"
           trap 'rm -f "$private_key"' EXIT
           openssl pkey -in "$private_key" -pubout -out "$RUNNER_TEMP/rosemary-update-public.pem"
-      - name: Sign update pointer and publish release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          SIGNING_KEY_B64: ${{ secrets.ROSEMARY_UPDATE_SIGNING_KEY_B64 }}
-        run: |
-          set -euo pipefail
-          private_key="$RUNNER_TEMP/rosemary-update-private.pem"
-          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$private_key"
-          chmod 600 "$private_key"
-          trap 'rm -f "$private_key"' EXIT
-          openssl pkey -in "$private_key" -pubout -out "$RUNNER_TEMP/rosemary-update-public.pem"
-
-          # --- AJOUTE LE BLOC ICI ---
-          actual_public=$(openssl pkey -in "$private_key" -pubout -outform DER | tail -c 32 | base64 -w 0)
-          test "$actual_public" = 'TA_PROPRE_CLE_PUBLIQUE_BASE64' || {
-            echo 'Signing key does not match the trust anchor compiled into Fleasion'; exit 1;
-          }
-          # --------------------------
-
-          python3 - <<'PY'
-
 
           python3 - <<'PY'
           import base64, hashlib, json, os, subprocess
@@ -363,4 +339,6 @@ jobs:
 previous_sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${content_path}?ref=${branch}" --jq '.sha' 2>/dev/null || true)
 args=(-X PUT "repos/${GITHUB_REPOSITORY}/contents/${content_path}" -f "branch=${branch}" -f "message=Update Windows Rosemary pointer ${ROSEMARY_SOURCE_COMMIT:0:12}" -f "content=$(base64 -w 0 rosemary-update-pointer.json)")
 [ -n "$previous_sha" ] && args+=(-f "sha=$previous_sha")
-gh api "${args[@]}" >/dev/null
+gh api "${args[@]}" >/dev/null   
+          cargo +"$RUST_TOOLCHAIN" fetch --locked
+          cargo +"$RUST_TOOLCHAIN" build --locked --offline --release --target "${{ matrix.rust_target }}" -p rosemary --bin rosemary
