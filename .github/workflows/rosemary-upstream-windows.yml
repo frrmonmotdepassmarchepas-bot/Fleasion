@@ -97,7 +97,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -Uri "https://github.com" -OutFile "$env:RUNNER_TEMP\SDL3.zip"
+          $base = "https://github.com"
+          $path = "/libsdl-org/SDL/releases/download/release-3.4.0/SDL3-devel-3.4.0-VC.zip"
+          Invoke-WebRequest -Uri ($base + $path) -OutFile "$env:RUNNER_TEMP\SDL3.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\SDL3.zip" -DestinationPath "$env:RUNNER_TEMP\SDL3"
           $sdlDir = (Get-ChildItem "$env:RUNNER_TEMP\SDL3" -Directory)[0].FullName
           "SDL3_INCLUDE_DIR=$sdlDir\include" | Out-File -FilePath $env:GITHUB_ENV -Append
