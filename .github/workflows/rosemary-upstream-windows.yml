@@ -86,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           git init upstream
-          git -C upstream remote add origin https://github.com
+          git -C upstream remote add origin https://github.com/microlift/rosemary.git
           git -C upstream fetch --depth 1 origin "$ROSEMARY_SOURCE_COMMIT"
           git -C upstream checkout --detach FETCH_HEAD
           test "$(git -C upstream rev-parse HEAD)" = "$ROSEMARY_SOURCE_COMMIT"
