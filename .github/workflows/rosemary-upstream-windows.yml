@@ -336,9 +336,8 @@ jobs:
 
           branch=main
           content_path=rosemary-updates/latest-windows.json
-previous_sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${content_path}?ref=${branch}" --jq '.sha' 2>/dev/null || true)
-args=(-X PUT "repos/${GITHUB_REPOSITORY}/contents/${content_path}" -f "branch=${branch}" -f "message=Update Windows Rosemary pointer ${ROSEMARY_SOURCE_COMMIT:0:12}" -f "content=$(base64 -w 0 rosemary-update-pointer.json)")
-[ -n "$previous_sha" ] && args+=(-f "sha=$previous_sha")
-gh api "${args[@]}" >/dev/null   
-          cargo +"$RUST_TOOLCHAIN" fetch --locked
-          cargo +"$RUST_TOOLCHAIN" build --locked --offline --release --target "${{ matrix.rust_target }}" -p rosemary --bin rosemary
+          previous_sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${content_path}?ref=${branch}" --jq '.sha' 2>/dev/null || true)
+          args=(-X PUT "repos/${GITHUB_REPOSITORY}/contents/${content_path}" -f "branch=${branch}" -f "message=Update Windows Rosemary pointer ${ROSEMARY_SOURCE_COMMIT:0:12}" -f "content=$(base64 -w 0 rosemary-update-pointer.json)")
+          [ -n "$previous_sha" ] && args+=(-f "sha=$previous_sha")
+          gh api "${args[@]}" >/dev/null
+
