@@ -123,8 +123,10 @@ jobs:
         run: |
           set -euo pipefail
           cd upstream
+          cargo +"$RUST_TOOLCHAIN" fetch --locked
+          cargo +"$RUST_TOOLCHAIN" build --locked --offline --release --target "${{ matrix.rust_target }}" -p rosemary --bin rosemary
 
-           - name: Package pinned runtime with manifest and hashes
+      - name: Package pinned runtime with manifest and hashes
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
@@ -169,6 +171,7 @@ jobs:
             sha256sum "${name}.zip" "${name}.json" > "SHA256SUMS.${ARCH}"
             sha256sum --check "SHA256SUMS.${ARCH}"
           )
+
 
       - name: Upload architecture-specific verification artifacts
         uses: actions/upload-artifact@v4
